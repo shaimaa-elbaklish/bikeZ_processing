@@ -77,7 +77,7 @@ def create_gis_zh_map(center_lat, center_lon, zoom_start=20, add_layer_control=T
     )
 
     folium.raster_layers.WmsTileLayer(
-        url="https://wms.zh.ch/OGDOrthoZH",
+        url="https://wms.zh.ch/OrthoZHWMS",   # was https://wms.zh.ch/OGDOrthoZH
         layers="ortho_s_2024",
         fmt="image/jpeg",
         transparent=False,
@@ -92,6 +92,118 @@ def create_gis_zh_map(center_lat, center_lon, zoom_start=20, add_layer_control=T
     if add_layer_control:
         folium.LayerControl().add_to(m)
     return m
+
+
+def fetch_gis_zh_ortho(bounds, path, res_m=0.10, margin_m=60, 
+                       layer="ortho_s_2024", timeout=180):
+    """Download an orthophoto covering `bounds` ([[south, west], [north, east]]).
+ 
+    res_m     target ground resolution in metres per pixel (native data: 0.05).
+    margin_m  extra ground metres added on every side of `bounds`.
+    Returns the image bounds as [[south, west], [north, east]].
+    """
+    import requests
+    from pathlib import Path
+    from pyproj import Transformer
+    
+    _to_3857 = Transformer.from_crs(4326, 3857, always_xy=True)
+    _to_4326 = Transformer.from_crs(3857, 4326, always_xy=True)
+    SERVER_MAX_PX = 14336                       # MaxWidth/MaxHeight from GetCapabilities
+
+    (south, west), (north, east) = bounds
+    k = 1.0 / np.cos(np.radians((south + north) / 2))  # Web Mercator stretch
+ 
+    x0, y0 = _to_3857.transform(west, south)
+    x1, y1 = _to_3857.transform(east, north)
+    pad = margin_m * k
+    x0, y0, x1, y1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
+ 
+    merc_per_px = res_m * k
+    w_px = np.ceil((x1 - x0) / merc_per_px)
+    h_px = np.ceil((y1 - y0) / merc_per_px)
+    biggest = max(w_px, h_px)
+    if biggest > SERVER_MAX_PX:  # keep within the server limit, coarser resolution
+        scale = SERVER_MAX_PX / biggest
+        w_px, h_px = np.floor(w_px * scale), np.floor(h_px * scale)
+        print(f"  note: capped at {SERVER_MAX_PX}px, effective resolution "
+              f"{res_m / scale:.3f} m/px")
+ 
+    r = requests.get(
+        "https://wms.zh.ch/OrthoZHWMS",
+        params=dict(
+            service="WMS", request="GetMap", version="1.3.0", layers=layer,
+            styles="", crs="EPSG:3857",            # EPSG:3857 is x,y order in WMS 1.3.0
+            bbox=f"{x0},{y0},{x1},{y1}", width=w_px, height=h_px,
+            format="image/jpeg", transparent="false",
+        ),
+        timeout=timeout,
+    )
+    r.raise_for_status()
+    ctype = r.headers.get("content-type", "")
+    if not ctype.startswith("image/"):  # e.g. 401 login page or WMS XML exception
+        raise RuntimeError(f"WMS did not return an image ({ctype}): {r.text[:300]}")
+ 
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_bytes(r.content)
+ 
+    west2, south2 = _to_4326.transform(x0, y0)
+    east2, north2 = _to_4326.transform(x1, y1)
+    return [[south2, west2], [north2, east2]]
+
+def add_gis_zh_ortho_backup(m, cache_path, res_m=0.10, margin_m=60, name=None,
+                     show_by_default=False, refresh=False, embed=False,
+                     html_dir="."):
+    """Add the offline orthophoto as a base layer of folium map `m`.
+ 
+    Call it AFTER adding your features, because the image extent is taken from
+    m.get_bounds(). The image and its bounds are cached next to `cache_path`
+    so re-running your script does not hit the server again.
+ 
+    show_by_default=False  keep the live WMS as the default base layer and
+                           offer the offline copy in the layer control.
+    show_by_default=True   show the offline copy first (use this when sharing
+                           files while the live service is unreliable).
+ 
+    embed=False  (default) the HTML only LINKS to the cached JPEG by relative
+                 path, so it stays small and the image loads on request. Share
+                 the HTML files together with the image folder.
+    embed=True   base64-embed the JPEG in the HTML (self-contained, ~1.33x the
+                 JPEG size added to every file).
+    html_dir     folder where the HTML will be saved; the link is written
+                 relative to it (e.g. html_dir="maps" if you save maps/x.html
+                 and the images live in ortho_cache/ -> "../ortho_cache/x.jpg").
+    """
+    import json
+    import base64
+    from pathlib import Path
+    
+    cache = Path(cache_path)
+    meta = cache.with_suffix(".json")
+ 
+    if refresh or not (cache.exists() and meta.exists()):
+        bounds = m.get_bounds()
+        img_bounds = fetch_gis_zh_ortho(bounds, cache, res_m=res_m, margin_m=margin_m)
+        meta.write_text(json.dumps(img_bounds))
+    img_bounds = json.loads(meta.read_text())
+ 
+    if embed:
+        image = "data:image/jpeg;base64," + base64.b64encode(cache.read_bytes()).decode()
+    else:
+        image = Path(os.path.relpath(cache, html_dir)).as_posix()
+    overlay = folium.raster_layers.ImageOverlay(
+        image=image if embed else "data:,",   # folium would inline a file path itself
+        bounds=img_bounds,
+        name=name or "Orthofoto ZH 2024/25 (offline copy)",
+        overlay=False,          # shows up as a base layer in the layer control
+        control=True,
+        show=show_by_default,
+        pixelated=False,        # smooth instead of blocky when zoomed past 5 cm
+        attr="© Kanton Zürich, GIS-ZH",
+    )
+    if not embed:
+        overlay.url = image                  # keep the plain relative link
+    overlay.add_to(m)
+    return img_bounds
 
 
 def plot_line_xy_2056(m, x_pts, y_pts, label, linecolor='black', lineweight=5, 
@@ -236,6 +348,7 @@ def create_registry_map(geometry_store, segment_registry, movement_registry,
                          center_lat=None, center_lon=None,
                          zoom_start=19,
                          base_map_src='swisstopo',
+                         add_ortho_backup=False,
                          save_path=None):
     """
     Visualize geometry_store, segment_registry, and movement_registry
@@ -737,7 +850,15 @@ def create_registry_map(geometry_store, segment_registry, movement_registry,
             ).add_to(fg)
  
         fg.add_to(m)
- 
+
+    # ── Ortho Image Backup ────────────────────────────────────────────────────
+    if add_ortho_backup and base_map_src == 'gis-zh':
+        cache_path = os.path.join(os.path.dirname(save_path), "ortho_cache",
+                                  os.path.splitext(os.path.basename(save_path))[0] + ".jpg")
+        add_gis_zh_ortho_backup(m, cache_path=cache_path, 
+                                html_dir=os.path.dirname(save_path), 
+                                res_m=0.05)
+    
     # ── Layer control ─────────────────────────────────────────────────────────
     folium.LayerControl(collapsed=False).add_to(m)
  

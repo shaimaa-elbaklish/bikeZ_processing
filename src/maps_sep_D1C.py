@@ -462,15 +462,22 @@ shutil.copy(save_path, dest_path)
 
 from tools_map_visualization import create_registry_map
 
+center_lonlat = _PROJ_2056_TO_LONLAT.transform(
+    np.mean(np.asarray(XY_2056_Bounds[0])),
+    np.mean(np.asarray(XY_2056_Bounds[1])),
+)
+
 m = create_registry_map(
     geometry_store, segment_registry, movement_registry,
     gdf_swisstopo,
+    center_lat=center_lonlat[1], center_lon=center_lonlat[0],
     save_path=f'../maps/registry_{date}_{intersection}_{code}.html',
 )
 
 m = create_registry_map(
     geometry_store, segment_registry, movement_registry,
     gdf_swisstopo,
-    base_map_src='gis-zh',
+    center_lat=center_lonlat[1], center_lon=center_lonlat[0],
+    base_map_src='gis-zh', add_ortho_backup=True,
     save_path=f'../maps/registry_location{loc_num}.html',
 )
